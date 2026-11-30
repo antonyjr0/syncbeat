@@ -11,6 +11,8 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets.US_ASCII
 import java.security.MessageDigest
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 
@@ -24,59 +26,90 @@ internal class ZeppDirectStatusServer(
         require(secret.size == 32 && (uid == 2000 || uid == 0) && pid > 0)
     }
 
-    // TCP has no SO_PEERCRED. Access is established by the bootstrap-only,
-    // 256-bit credential. After authentication the listening socket closes,
-    // binding the session to that one connection until the app disconnects.
-    private val credential = Base64.getEncoder().encode(secret)
+    private val credential = secret.copyOf()
     private val listener = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
     val port: Int = listener.localPort
     @Volatile private var client: Socket? = null
     @Volatile private var closed = false
+    private var paired = false
+    private var connectionSequence = 0L
+
+    private fun sign(message: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(credential, "HmacSHA256"))
+        return Base64.getEncoder().encodeToString(mac.doFinal(message.toByteArray(US_ASCII)))
+    }
 
     fun serve() {
-        val authenticationDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+        val pairingDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
         try {
-            while (!closed && !listener.isClosed) {
+            while (!closed) {
+                listener.soTimeout = if (paired) 0 else remainingMillis(pairingDeadline)
+                val connection = listener.accept()
                 try {
-                    listener.soTimeout = remainingMillis(authenticationDeadline)
-                    listener.accept().use { connection ->
+                    connection.use {
                         client = connection
-                        if (!connection.inetAddress.isLoopbackAddress) return@use
-                        val frame = readLine(connection, authenticationDeadline) ?: return@use
-                        val id = requestId(frame) ?: return@use
-                        val command = frame.substringAfter('|')
-                        val supplied = command.removePrefix("AUTH ").toByteArray(US_ASCII)
-                        val authorized = command.startsWith("AUTH ") && MessageDigest.isEqual(credential, supplied)
-                        supplied.fill(0)
-                        if (!authorized) {
-                            reply(connection, id, "ERR")
-                            return@use
-                        }
-                        credential.fill(0)
-                        listener.close()
-                        reply(connection, id, "OK")
-                        while (!closed) {
-                            val request = readLine(connection, null) ?: return
-                            val requestId = requestId(request) ?: return
-                            val command = request.substringAfter('|')
-                            val response = when {
-                                command == "STATUS" -> "STATUS:1:$uid:$pid"
-                                command == "PING" -> "OK"
-                                command == "RESTORE" || command.matches(Regex("BEGIN [0-9]{5,6}")) -> leaseCommand(command)
-                                else -> "ERR"
-                            }
-                            reply(connection, requestId, response)
-                        }
-                        return
+                        if (!closed) serveClient(connection, pairingDeadline)
                     }
                 } catch (_: IOException) {
-                    if (listener.isClosed || System.nanoTime() >= authenticationDeadline) return
+                    // A disconnected client can reconnect with a fresh challenge.
                 } finally {
                     client = null
                 }
             }
+        } catch (_: SocketTimeoutException) {
+            // A launch that never authenticates an app should not stay resident.
+        } catch (error: IOException) {
+            if (!closed) throw error
         } finally {
             close()
+        }
+    }
+
+    private fun serveClient(connection: Socket, pairingDeadline: Long) {
+        val clientDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        val deadline = if (paired) clientDeadline else minOf(clientDeadline, pairingDeadline)
+        val hello = readLine(connection, deadline) ?: return
+        val helloId = requestId(hello) ?: return
+        val nonce = hello.substringAfter("|HELLO ", "")
+        if (!nonce.matches(Regex("[0-9a-f]{64}"))) return
+        // Each bootstrap has a new key. A counter under that key gives each
+        // connection a distinct challenge, even if a client repeats its nonce.
+        val challenge = sign("challenge:${++connectionSequence}")
+        val context = "$nonce:$challenge"
+        reply(connection, helloId, "HELLO:$challenge:${sign("hello:$context")}")
+        var sequence = helloId.toLong()
+        var authenticated = false
+        var leaseStarted = false
+        try {
+            while (!closed) {
+                val request = readLine(connection, if (authenticated) null else deadline) ?: return
+                val fields = request.split('|')
+                val id = requestId(request) ?: return
+                if (fields.size != 3 || id.toLong() <= sequence) return
+                val command = fields[1]
+                val expected = sign("request:$context:$id:$command")
+                if (!MessageDigest.isEqual(expected.toByteArray(US_ASCII), fields[2].toByteArray(US_ASCII))) return
+                if (!authenticated && command != "STATUS") return
+                authenticated = true
+                paired = true
+                sequence = id.toLong()
+                val response = when {
+                    command == "STATUS" -> "STATUS:1:$uid:$pid"
+                    command == "PING" -> "OK"
+                    command == "RESTORE" -> leaseCommand(command).also {
+                        if (it == "OK") leaseStarted = false
+                    }
+                    command.matches(Regex("BEGIN [0-9]{5,6}")) -> {
+                        leaseStarted = true
+                        leaseCommand(command)
+                    }
+                    else -> "ERR"
+                }
+                reply(connection, id, "$response|${sign("reply:$context:$id:$response")}")
+            }
+        } finally {
+            if (leaseStarted) leaseCommand("RESTORE")
         }
     }
 

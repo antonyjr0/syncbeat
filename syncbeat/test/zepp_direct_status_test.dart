@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:syncbeat/features/zepp/zepp_adb_stream.dart';
 import 'package:syncbeat/features/zepp/zepp_direct_status.dart';
@@ -62,25 +63,39 @@ void main() {
       Socket? peer;
       var connections = 0;
       final requests = <String>[];
+      final challenge = base64Encode(List.filled(32, 23));
+      final mac = Hmac(sha256, base64Decode(credential));
+      String sign(String text) =>
+          base64Encode(mac.convert(ascii.encode(text)).bytes);
       final accepted = server.listen((socket) {
         connections++;
         peer = socket;
+        late String context;
         socket
             .cast<List<int>>()
             .transform(utf8.decoder)
             .transform(const LineSplitter())
             .listen((line) {
-              final id = line.split('|').first;
-              final command = line.substring(line.indexOf('|') + 1);
+              final fields = line.split('|');
+              final id = fields[0];
+              final command = fields[1];
+              if (command.startsWith('HELLO ')) {
+                context = '${command.substring(6)}:$challenge';
+                socket.write(
+                  '$id|HELLO:$challenge:${sign('hello:$context')}\n',
+                );
+                return;
+              }
+              expect(fields[2], sign('request:$context:$id:$command'));
               requests.add(command);
-              final response = command == 'AUTH $credential'
-                  ? 'OK'
-                  : switch (command) {
-                      'STATUS' => 'STATUS:1:2000:1234',
-                      'BEGIN 20000' || 'PING' || 'RESTORE' => 'OK',
-                      _ => 'ERR',
-                    };
-              socket.write('$id|$response\n');
+              final response = switch (command) {
+                'STATUS' => 'STATUS:1:2000:1234',
+                'BEGIN 20000' || 'PING' || 'RESTORE' => 'OK',
+                _ => 'ERR',
+              };
+              socket.write(
+                '$id|$response|${sign('reply:$context:$id:$response')}\n',
+              );
             }, onError: (_) {});
       });
       try {
@@ -96,7 +111,7 @@ void main() {
         await session.restore();
         expect(connections, 1);
         expect(requests, [
-          'AUTH $credential',
+          'STATUS',
           'STATUS',
           'BEGIN 20000',
           'PING',
@@ -110,6 +125,13 @@ void main() {
         await session.close();
         expect(session.connected, isFalse);
         expect(connections, 1);
+        final reopened = await ZeppDirectStatusSession.connect(
+          server.port,
+          credential,
+        );
+        expect((await reopened.readStatus()).pid, first.pid);
+        await reopened.close();
+        expect(connections, 2);
       } finally {
         peer?.destroy();
         await accepted.cancel();

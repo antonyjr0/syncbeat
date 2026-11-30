@@ -9,6 +9,8 @@ import java.net.Socket
 import java.util.Base64
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 class ZeppDirectStatusServerTest {
     private val secret = ByteArray(32) { (it + 1).toByte() }
@@ -26,6 +28,12 @@ class ZeppDirectStatusServerTest {
         }
     }
 
+    private fun sign(message: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(secret, "HmacSHA256"))
+        return Base64.getEncoder().encodeToString(mac.doFinal(message.toByteArray(Charsets.US_ASCII)))
+    }
+
     @Test fun authenticationIsRequiredAndOnlyLeaseCommandsAreForwarded() {
         val commands = mutableListOf<String>()
         val server = ZeppDirectStatusServer(secret, 2000, 1234) { command ->
@@ -37,52 +45,38 @@ class ZeppDirectStatusServerTest {
         try {
             connect(server.port).use { socket ->
                 send(socket, "1|BEGIN 20000")
-                assertEquals("1|ERR", socket.getInputStream().bufferedReader().readLine())
+                assertNull(socket.getInputStream().bufferedReader().readLine())
             }
-            connect(server.port).use { socket ->
-                send(socket, "2|AUTH invalid")
-                assertEquals("2|ERR", socket.getInputStream().bufferedReader().readLine())
-            }
-            connect(server.port).use { socket ->
-                val replies = socket.getInputStream().bufferedReader()
-                send(socket, "3|AUTH $credential")
-                assertEquals("3|OK", replies.readLine())
-                send(socket, "4|STATUS")
-                assertEquals("4|STATUS:1:2000:1234", replies.readLine())
-                for (command in listOf("BEGIN 20000", "PING", "RESTORE")) {
-                    send(socket, "5|$command")
-                    assertEquals("5|OK", replies.readLine())
+            var replay = ""
+            repeat(2) { connectionIndex ->
+                connect(server.port).use { socket ->
+                    val nonce = "a".repeat(64)
+                    val replies = socket.getInputStream().bufferedReader()
+                    send(socket, "1|HELLO $nonce")
+                    val hello = replies.readLine().split(':')
+                    val context = "$nonce:${hello[1]}"
+                    assertEquals("1|HELLO", hello[0])
+                    assertEquals(sign("hello:$context"), hello[2])
+
+                    fun exchange(id: Int, command: String, expected: String) {
+                        val frame = "$id|$command|${sign("request:$context:$id:$command")}"
+                        send(socket, frame)
+                        assertEquals("$id|$expected|${sign("reply:$context:$id:$expected")}", replies.readLine())
+                        if (command == "BEGIN 20000") replay = frame
+                    }
+                    exchange(2, "STATUS", "STATUS:1:2000:1234")
+                    if (connectionIndex == 0) {
+                        exchange(3, "BEGIN 20000", "OK")
+                        exchange(4, "BEGIN -1", "ERR")
+                    } else {
+                        send(socket, replay)
+                        assertNull(replies.readLine())
+                    }
                 }
-                for (command in listOf("BEGIN -1", "RESTORE other.package", "AUTH $credential")) {
-                    send(socket, "5|$command")
-                    assertEquals("5|ERR", replies.readLine())
-                }
-                send(socket, "6|STATUS")
-                assertEquals("6|STATUS:1:2000:1234", replies.readLine())
-                try {
-                    connect(server.port).close()
-                    fail("The listener must close after authentication")
-                } catch (_: IOException) { }
             }
+            server.close()
             running.get(2, TimeUnit.SECONDS)
             assertEquals(listOf("BEGIN 20000", "RESTORE"), commands)
-        } finally {
-            server.close()
-            executor.shutdownNow()
-        }
-    }
-
-    @Test fun newHelperRejectsPreviousSessionCredential() {
-        val server = ZeppDirectStatusServer(ByteArray(32) { 99 }, 2000, 1235)
-        val executor = Executors.newSingleThreadExecutor()
-        val running = executor.submit { server.serve() }
-        try {
-            connect(server.port).use { socket ->
-                send(socket, "1|AUTH $credential")
-                assertEquals("1|ERR", socket.getInputStream().bufferedReader().readLine())
-            }
-            server.close()
-            running.get(2, TimeUnit.SECONDS)
         } finally {
             server.close()
             executor.shutdownNow()

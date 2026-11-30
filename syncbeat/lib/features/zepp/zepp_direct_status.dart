@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
 
 import 'zepp_adb_requests.dart';
 import 'zepp_adb_stream.dart';
@@ -75,24 +78,65 @@ class ZeppDirectStatus {
 
 /// Authenticated local session that survives the loss of the ADB transport.
 class ZeppDirectStatusSession {
-  ZeppDirectStatusSession._(this._socket) {
+  ZeppDirectStatusSession._(this._socket, this._mac) {
     _subscription = _socket
         .cast<List<int>>()
-        .transform(utf8.decoder)
+        .transform(ascii.decoder)
         .transform(const LineSplitter())
         .listen(
-          _requests.receive,
+          _receive,
           onDone: () => unawaited(close()),
           onError: (_) => unawaited(close()),
         );
   }
 
   final Socket _socket;
+  final Hmac _mac;
+  String? _context;
+
+  String _sign(String message) =>
+      base64Encode(_mac.convert(ascii.encode(message)).bytes);
+
+  bool _verify(String message, String signature) {
+    final expected = _sign(message);
+    if (expected.length != signature.length) return false;
+    var mismatch = 0;
+    for (var index = 0; index < expected.length; index++) {
+      mismatch |= expected.codeUnitAt(index) ^ signature.codeUnitAt(index);
+    }
+    return mismatch == 0;
+  }
+
+  void _receive(String line) {
+    final context = _context;
+    if (context == null) {
+      _requests.receive(line);
+      return;
+    }
+    final fields = line.split('|');
+    if (fields.length != 3 ||
+        !_verify('reply:$context:${fields[0]}:${fields[1]}', fields[2])) {
+      unawaited(close());
+      return;
+    }
+    _requests.receive('${fields[0]}|${fields[1]}');
+  }
+
   late final StreamSubscription<String> _subscription;
   bool _closed = false;
   late final _requests = ZeppAdbRequests((line) async {
     if (_closed) return false;
-    _socket.add(utf8.encode(line));
+    final context = _context;
+    if (context == null) {
+      _socket.add(ascii.encode(line));
+    } else {
+      final frame = line.trimRight();
+      final separator = frame.indexOf('|');
+      final id = frame.substring(0, separator);
+      final command = frame.substring(separator + 1);
+      final signature = _sign('request:$context:$id:$command');
+      _socket.add(ascii.encode('$frame|$signature\n'));
+    }
     await _socket.flush();
     return !_closed;
   }, replyTimeout: const Duration(seconds: 5));
@@ -127,6 +171,10 @@ class ZeppDirectStatusSession {
         'Indirizzo del canale locale non valido.',
       );
     }
+    final key = base64Decode(credential);
+    if (key.length != 32) throw const FormatException('Invalid credential');
+    final mac = Hmac(sha256, key);
+    key.fillRange(0, key.length, 0);
     final Socket socket;
     try {
       socket = await Socket.connect(
@@ -140,11 +188,26 @@ class ZeppDirectStatusSession {
         'Collegamento al canale locale non riuscito. Prepara nuovamente il canale con Wi-Fi.',
       );
     }
-    final session = ZeppDirectStatusSession._(socket);
+    final session = ZeppDirectStatusSession._(socket, mac);
     try {
-      // AUTH's payload stays on the bootstrap/local connection. The request
-      // logger records only the fixed AUTH phase code and numeric request ID.
-      await session._requests.request('AUTH $credential');
+      final random = Random.secure();
+      final nonce = List.generate(
+        32,
+        (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+      ).join();
+      final hello = (await session._requests.request(
+        'HELLO $nonce',
+      )).split(':');
+      if (hello.length != 3 ||
+          !RegExp(r'^[A-Za-z0-9+/]{43}=$').hasMatch(hello[1])) {
+        throw const FormatException('Invalid challenge');
+      }
+      final context = '$nonce:${hello[1]}';
+      if (!session._verify('hello:$context', hello[2])) {
+        throw const FormatException('Invalid server signature');
+      }
+      session._context = context;
+      await session.readStatus();
       return session;
     } catch (_) {
       await session.close();

@@ -27,6 +27,7 @@ class EmbeddedAdb {
   static final instance = EmbeddedAdb._();
   static const channel = MethodChannel('syncbeat/embedded_adb');
   static const _storage = FlutterSecureStorage();
+  static const _offlineEndpointKey = 'zepp_offline_endpoint_v2';
   AdbCrypto? _identity;
   Future<AdbCrypto>? _identityLoading;
   AdbConnection? _connection;
@@ -140,6 +141,7 @@ class EmbeddedAdb {
       try {
         switch (call.method) {
           case 'ready':
+            if (!ready) await _openingPreparation;
             return ready || _directStatus?.connected == true;
           case 'diagnostics':
             // Never reconnect or bootstrap during observation.
@@ -443,8 +445,10 @@ class EmbeddedAdb {
     startupStatus.value = 'Preparazione del collegamento all’orologio…';
     startupFailed.value = false;
     try {
-      if (!alreadyConnected) await connectAutomatically();
-      await prepareOfflineStatus(allowReconnect: false);
+      await prepareOfflineStatus(
+        allowReconnect: false,
+        connectOnMiss: !alreadyConnected,
+      );
       startupStatus.value =
           'Collegamento preparato. Per inviare un brano premi Invia all’orologio.';
       zeppDiagnostic('APP_PREPARATION_READY');
@@ -461,6 +465,7 @@ class EmbeddedAdb {
 
   Future<ZeppDirectStatus> prepareOfflineStatus({
     bool allowReconnect = true,
+    bool connectOnMiss = false,
   }) async {
     if (_active) {
       throw const ZeppBootstrapException(
@@ -469,9 +474,16 @@ class EmbeddedAdb {
       );
     }
     final existing = _directStatus;
-    if (existing != null && existing.connected) return existing.readStatus();
+    if (existing != null && existing.connected) {
+      try {
+        return await existing.readStatus();
+      } on ZeppBootstrapException {
+        // A stale socket can be reconnected before using ADB.
+      }
+    }
     final preparation = _directPreparation ??= _startDirectStatus(
       allowReconnect: allowReconnect,
+      connectOnMiss: connectOnMiss,
     );
     try {
       final session = await preparation;
@@ -494,8 +506,24 @@ class EmbeddedAdb {
   }
 
   Future<ZeppDirectStatusSession> _startDirectStatus({
-    bool allowReconnect = true,
+    required bool allowReconnect,
+    required bool connectOnMiss,
   }) async {
+    final saved = await _storage.read(key: _offlineEndpointKey);
+    final fields = saved?.split(':');
+    if (fields != null && fields.length == 2) {
+      final port = int.tryParse(fields[0]);
+      if (port != null) {
+        try {
+          return await ZeppDirectStatusSession.connect(port, fields[1]);
+        } on ZeppBootstrapException {
+          // Keep the endpoint if the service is temporarily unavailable.
+        } on FormatException {
+          // Invalid saved data can be replaced by a new preparation.
+        }
+      }
+    }
+    if (connectOnMiss && !ready) await connectAutomatically();
     if (!ready && (!allowReconnect || !await reconnect())) {
       throw const ZeppBootstrapException(
         'DIRECT_ADB_UNAVAILABLE',
@@ -506,7 +534,7 @@ class EmbeddedAdb {
     final generation = _connectionGeneration;
     final apk = await _bootstrapApk();
     // Independent from the public endpoint nonce of the permission helper.
-    // RAM only. It is sent once on stdin after the non-echo input marker.
+    // Sent on stdin after the non-echo input marker, then stored securely.
     final random = Random.secure();
     final bytes = List<int>.generate(32, (_) => random.nextInt(256));
     final credential = base64Encode(bytes);
@@ -535,7 +563,17 @@ class EmbeddedAdb {
       );
     }
     // From here the new session has no ADB dependency, including Wi-Fi loss.
-    return ZeppDirectStatusSession.connect(port, credential);
+    final session = await ZeppDirectStatusSession.connect(port, credential);
+    try {
+      await _storage.write(
+        key: _offlineEndpointKey,
+        value: '$port:$credential',
+      );
+      return session;
+    } catch (_) {
+      await session.close();
+      rethrow;
+    }
   }
 
   Future<String> _bootstrapApk() async {

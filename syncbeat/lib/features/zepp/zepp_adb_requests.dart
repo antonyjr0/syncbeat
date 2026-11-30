@@ -48,7 +48,8 @@ class ZeppAdbRequests {
         }
         final response = await reply.future.timeout(replyTimeout);
         if (response != 'OK' &&
-            !(command == 'STATUS' && response.startsWith('STATUS:'))) {
+            !(command == 'STATUS' && response.startsWith('STATUS:')) &&
+            !(code == 'HELLO' && response.startsWith('HELLO:'))) {
           throw StateError(
             'Sospensione o ripristino dei permessi non confermato.',
           );
